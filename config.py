@@ -24,8 +24,8 @@ ACLEDA_LINK: str = os.getenv("ACLEDA_LINK", "").strip()
 ABA_INFO: str = os.getenv("ABA_INFO", "").strip()
 WING_INFO: str = os.getenv("WING_INFO", "").strip()
 
-PLANS: dict[str, dict[str, int | str]] = {
-    "1m": {"label": "១ ខែ (30 ថ្ងៃ)", "days": 30, "price": 5},
-    "3m": {"label": "៣ ខែ (90 ថ្ងៃ)", "days": 90, "price": 12},
-    "1y": {"label": "១ ឆ្នាំ (365 ថ្ងៃ)", "days": 365, "price": 40},
+PLANS: dict[str, dict[str, int | float | str]] = {
+    "1m": {"label": "១ ខែ (30 ថ្ងៃ)", "days": 30, "price": 1.25},
+    "3m": {"label": "៣ ខែ (90 ថ្ងៃ)", "days": 90, "price": 3},
+    "1y": {"label": "១ ឆ្នាំ (365 ថ្ងៃ)", "days": 365, "price": 10},
 }

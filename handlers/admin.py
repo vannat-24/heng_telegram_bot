@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from aiogram import Bot, F, Router
 from aiogram.filters import Command
 from aiogram.types import (
@@ -38,7 +38,7 @@ router.callback_query.filter(F.from_user.id.in_(ADMIN_IDS))
 
 async def activate_user_subscription(
     bot: Bot, target_id: int, plan_code: str
-) -> tuple[datetime, str | None, bool]:
+) -> tuple[datetime | None, str | None, bool]:
     plan = PLANS[plan_code]
     expires_at = await grant_subscription(
         user_id=target_id,
@@ -56,7 +56,7 @@ async def activate_user_subscription(
 
     invite_link: str | None = None
     try:
-        invite_exp = datetime.now(expires_at.tzinfo) + timedelta(hours=24)
+        invite_exp = datetime.now(timezone.utc) + timedelta(hours=24)
         invite = await bot.create_chat_invite_link(
             chat_id=CHANNEL_ID,
             member_limit=1,
@@ -67,19 +67,26 @@ async def activate_user_subscription(
     except Exception as e:
         logger.error("Failed to create invite link for %s: %s", target_id, e)
 
-    exp_str = expires_at.strftime("%Y-%m-%d %H:%M UTC")
+    if expires_at is not None:
+        exp_str = expires_at.strftime("%Y-%m-%d %H:%M UTC")
+        msg_text = (
+            f"🎉 សមាជិកភាព VIP ({plan['label']}) ត្រូវបានបន្តជូនអ្នកហើយ!\n"
+            f"📅 ផុតកំណត់ថ្មី៖ {exp_str}\n\n"
+            "🔗 ប្រសិនបើមិនទាន់ចូល Group សូមចុចតំណខាងក្រោម (24h)៖\n"
+            f"{invite_link or ''}"
+        )
+    else:
+        msg_text = (
+            f"🎉 ការបង់ប្រាក់គម្រោង {plan['label']} ត្រូវបានអនុម័តហើយ!\n"
+            "📌 <b>សម្គាល់៖</b> ថ្ងៃប្រើប្រាស់ <b>មិនទាន់ចាប់ផ្តើមរាប់ទេ</b> រហូតដល់អ្នកចុចចូល Group!\n\n"
+            "🔗 ចុចតំណខាងក្រោមដើម្បីចូល Group (ប្រើបាន ១ នាក់ ផុតកំណត់ក្នុង 24 ម៉ោង)៖\n"
+            f"{invite_link or ''}"
+        )
+
     user_notified = False
     if invite_link:
         try:
-            await bot.send_message(
-                chat_id=target_id,
-                text=(
-                    f"🎉 សមាជិកភាព VIP ({plan['label']}) ត្រូវបានបើកជូនអ្នកហើយ!\n"
-                    f"📅 ផុតកំណត់៖ {exp_str}\n\n"
-                    "🔗 ចុចតំណខាងក្រោមដើម្បីចូល Channel (ប្រើបានតែម្នាក់ឯង ផុតកំណត់ក្នុង 24 ម៉ោង)៖\n"
-                    f"{invite_link}"
-                ),
-            )
+            await bot.send_message(chat_id=target_id, text=msg_text, parse_mode="HTML")
             user_notified = True
         except Exception as e:
             logger.warning("Failed to notify user %s: %s", target_id, e)
@@ -105,7 +112,11 @@ async def cb_approve_payment(callback: CallbackQuery, bot: Bot) -> None:
     expires_at, invite_link, user_notified = await activate_user_subscription(
         bot, target_id, plan_code
     )
-    exp_str = expires_at.strftime("%Y-%m-%d %H:%M UTC")
+    exp_str = (
+        expires_at.strftime("%Y-%m-%d %H:%M UTC")
+        if expires_at
+        else "រង់ចាំ User ចូល Group ទើបចាប់ផ្តើមរាប់ថ្ងៃ"
+    )
     admin_name = callback.from_user.full_name
 
     new_caption = (
@@ -188,7 +199,11 @@ async def cmd_grant(message: Message, bot: Bot) -> None:
     expires_at, invite_link, user_notified = await activate_user_subscription(
         bot, target_id, plan_code
     )
-    exp_str = expires_at.strftime("%Y-%m-%d %H:%M UTC")
+    exp_str = (
+        expires_at.strftime("%Y-%m-%d %H:%M UTC")
+        if expires_at
+        else "រង់ចាំ User ចូល Group ទើបចាប់ផ្តើមរាប់ថ្ងៃ"
+    )
     status_note = (
         "បានផ្ញើទៅ User រួចរាល់"
         if user_notified

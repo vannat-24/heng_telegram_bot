@@ -53,8 +53,11 @@ async def main() -> None:
     health_server = await start_health_server()
     scheduler_task = asyncio.create_task(run_scheduler(bot))
     try:
+        await bot.delete_webhook(drop_pending_updates=False)
         logging.info("Bot is starting...")
-        await dp.start_polling(bot)
+        await dp.start_polling(
+            bot, allowed_updates=["message", "callback_query", "chat_member"]
+        )
     finally:
         scheduler_task.cancel()
         await asyncio.gather(scheduler_task, return_exceptions=True)

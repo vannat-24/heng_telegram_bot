@@ -44,6 +44,8 @@ async def init_db() -> None:
                     user_id BIGINT PRIMARY KEY,
                     plan TEXT NOT NULL,
                     price DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    days INTEGER NOT NULL DEFAULT 30,
+                    status TEXT NOT NULL DEFAULT 'active',
                     started_at TEXT NOT NULL,
                     expires_at TEXT NOT NULL,
                     is_active INTEGER NOT NULL DEFAULT 1,
@@ -51,6 +53,8 @@ async def init_db() -> None:
                 )
                 """
             )
+            await conn.execute("ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS days INTEGER NOT NULL DEFAULT 30")
+            await conn.execute("ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active'")
             await conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS payments (
@@ -159,6 +163,8 @@ async def init_db() -> None:
                 user_id INTEGER PRIMARY KEY,
                 plan TEXT NOT NULL,
                 price REAL NOT NULL DEFAULT 0,
+                days INTEGER NOT NULL DEFAULT 30,
+                status TEXT NOT NULL DEFAULT 'active',
                 started_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
                 is_active INTEGER NOT NULL DEFAULT 1,
@@ -166,6 +172,14 @@ async def init_db() -> None:
             )
             """
         )
+        for alter_sql in (
+            "ALTER TABLE subscriptions ADD COLUMN days INTEGER NOT NULL DEFAULT 30",
+            "ALTER TABLE subscriptions ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+        ):
+            try:
+                await db.execute(alter_sql)
+            except Exception:
+                pass
         await db.execute(
             """
             CREATE TABLE IF NOT EXISTS payments (
@@ -300,7 +314,7 @@ async def get_user(user_id: int) -> dict | None:
             return dict(row) if row else None
 
 
-async def grant_subscription(user_id: int, plan: str, days: int, price: float) -> datetime:
+async def grant_subscription(user_id: int, plan: str, days: int, price: float) -> datetime | None:
     now = utc_now()
     if USE_POSTGRES:
         pool = await _get_pg_pool()
@@ -309,32 +323,46 @@ async def grant_subscription(user_id: int, plan: str, days: int, price: float) -
                 "SELECT expires_at, is_active FROM subscriptions WHERE user_id = $1",
                 user_id,
             )
-            if row and row["is_active"] == 1:
+            if row and row["is_active"] == 1 and row["expires_at"]:
                 current_exp = datetime.fromisoformat(row["expires_at"])
-                base_time = current_exp if current_exp > now else now
-            else:
-                base_time = now
+                if current_exp > now:
+                    new_expires = current_exp + timedelta(days=days)
+                    await conn.execute(
+                        """
+                        UPDATE subscriptions
+                        SET plan = $2, price = $3, days = $4, status = 'active',
+                            expires_at = $5, is_active = 1, reminded_3d = 0
+                        WHERE user_id = $1
+                        """,
+                        user_id, plan, price, days, new_expires.isoformat(),
+                    )
+                    await conn.execute(
+                        "INSERT INTO payments (user_id, plan, amount, created_at) VALUES ($1, $2, $3, $4)",
+                        user_id, plan, price, now.isoformat(),
+                    )
+                    return new_expires
 
-            new_expires = base_time + timedelta(days=days)
             await conn.execute(
                 """
-                INSERT INTO subscriptions (user_id, plan, price, started_at, expires_at, is_active, reminded_3d)
-                VALUES ($1, $2, $3, $4, $5, 1, 0)
+                INSERT INTO subscriptions (user_id, plan, price, days, status, started_at, expires_at, is_active, reminded_3d)
+                VALUES ($1, $2, $3, $4, 'pending_join', '', '', 0, 0)
                 ON CONFLICT(user_id) DO UPDATE SET
                     plan = EXCLUDED.plan,
                     price = EXCLUDED.price,
-                    started_at = EXCLUDED.started_at,
-                    expires_at = EXCLUDED.expires_at,
-                    is_active = 1,
+                    days = EXCLUDED.days,
+                    status = 'pending_join',
+                    started_at = '',
+                    expires_at = '',
+                    is_active = 0,
                     reminded_3d = 0
                 """,
-                user_id, plan, price, now.isoformat(), new_expires.isoformat(),
+                user_id, plan, price, days,
             )
             await conn.execute(
                 "INSERT INTO payments (user_id, plan, amount, created_at) VALUES ($1, $2, $3, $4)",
                 user_id, plan, price, now.isoformat(),
             )
-        return new_expires
+        return None
 
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
@@ -343,33 +371,97 @@ async def grant_subscription(user_id: int, plan: str, days: int, price: float) -
         ) as cursor:
             row = await cursor.fetchone()
 
-        if row and row[1] == 1:
+        if row and row[1] == 1 and row[0]:
             current_exp = datetime.fromisoformat(row[0])
-            base_time = current_exp if current_exp > now else now
-        else:
-            base_time = now
+            if current_exp > now:
+                new_expires = current_exp + timedelta(days=days)
+                await db.execute(
+                    """
+                    UPDATE subscriptions
+                    SET plan = ?, price = ?, days = ?, status = 'active',
+                        expires_at = ?, is_active = 1, reminded_3d = 0
+                    WHERE user_id = ?
+                    """,
+                    (plan, price, days, new_expires.isoformat(), user_id),
+                )
+                await db.execute(
+                    "INSERT INTO payments (user_id, plan, amount, created_at) VALUES (?, ?, ?, ?)",
+                    (user_id, plan, price, now.isoformat()),
+                )
+                await db.commit()
+                return new_expires
 
-        new_expires = base_time + timedelta(days=days)
         await db.execute(
             """
-            INSERT INTO subscriptions (user_id, plan, price, started_at, expires_at, is_active, reminded_3d)
-            VALUES (?, ?, ?, ?, ?, 1, 0)
+            INSERT INTO subscriptions (user_id, plan, price, days, status, started_at, expires_at, is_active, reminded_3d)
+            VALUES (?, ?, ?, ?, 'pending_join', '', '', 0, 0)
             ON CONFLICT(user_id) DO UPDATE SET
                 plan = excluded.plan,
                 price = excluded.price,
-                started_at = excluded.started_at,
-                expires_at = excluded.expires_at,
-                is_active = 1,
+                days = excluded.days,
+                status = 'pending_join',
+                started_at = '',
+                expires_at = '',
+                is_active = 0,
                 reminded_3d = 0
             """,
-            (user_id, plan, price, now.isoformat(), new_expires.isoformat()),
+            (user_id, plan, price, days),
         )
         await db.execute(
             "INSERT INTO payments (user_id, plan, amount, created_at) VALUES (?, ?, ?, ?)",
             (user_id, plan, price, now.isoformat()),
         )
         await db.commit()
-    return new_expires
+    return None
+
+
+async def activate_pending_join(user_id: int) -> dict | None:
+    now = utc_now()
+    if USE_POSTGRES:
+        pool = await _get_pg_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM subscriptions WHERE user_id = $1 AND status = 'pending_join'",
+                user_id,
+            )
+            if not row:
+                return None
+            days = int(row["days"] or 30)
+            expires_at = now + timedelta(days=days)
+            updated = await conn.fetchrow(
+                """
+                UPDATE subscriptions
+                SET status = 'active', started_at = $2, expires_at = $3, is_active = 1, reminded_3d = 0
+                WHERE user_id = $1
+                RETURNING *
+                """,
+                user_id, now.isoformat(), expires_at.isoformat(),
+            )
+            return dict(updated) if updated else None
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM subscriptions WHERE user_id = ? AND status = 'pending_join'",
+            (user_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if not row:
+            return None
+        days = int(row["days"] or 30)
+        expires_at = now + timedelta(days=days)
+        await db.execute(
+            """
+            UPDATE subscriptions
+            SET status = 'active', started_at = ?, expires_at = ?, is_active = 1, reminded_3d = 0
+            WHERE user_id = ?
+            """,
+            (now.isoformat(), expires_at.isoformat(), user_id),
+        )
+        await db.commit()
+        async with db.execute("SELECT * FROM subscriptions WHERE user_id = ?", (user_id,)) as cursor:
+            updated = await cursor.fetchone()
+            return dict(updated) if updated else None
 
 
 async def revoke_subscription(user_id: int) -> None:
@@ -377,14 +469,14 @@ async def revoke_subscription(user_id: int) -> None:
         pool = await _get_pg_pool()
         async with pool.acquire() as conn:
             await conn.execute(
-                "UPDATE subscriptions SET is_active = 0 WHERE user_id = $1",
+                "UPDATE subscriptions SET is_active = 0, status = 'revoked' WHERE user_id = $1",
                 user_id,
             )
         return
 
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            "UPDATE subscriptions SET is_active = 0 WHERE user_id = ?",
+            "UPDATE subscriptions SET is_active = 0, status = 'revoked' WHERE user_id = ?",
             (user_id,),
         )
         await db.commit()
@@ -971,3 +1063,34 @@ async def set_setting(key: str, value: str) -> None:
             (key, value),
         )
         await db.commit()
+
+
+async def list_all_members() -> list[dict]:
+    query = """
+        SELECT
+            u.user_id,
+            u.username,
+            u.full_name,
+            u.created_at,
+            s.plan,
+            s.price,
+            s.days,
+            s.status,
+            s.started_at,
+            s.expires_at,
+            s.is_active
+        FROM users u
+        LEFT JOIN subscriptions s ON u.user_id = s.user_id
+        ORDER BY u.created_at DESC
+    """
+    if USE_POSTGRES:
+        pool = await _get_pg_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(query)
+            return [dict(r) for r in rows]
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(query) as cursor:
+            rows = await cursor.fetchall()
+            return [dict(r) for r in rows]

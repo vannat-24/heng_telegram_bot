@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 from aiogram import Bot, F, Router
 from aiogram.filters import Command, CommandStart
@@ -7,24 +7,26 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     CallbackQuery,
+    ChatMemberUpdated,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
     URLInputFile,
-    WebAppInfo,
 )
 
 from ai_reply import generate_ai_reply
-from config import ABA_INFO, ACLEDA_INFO, ACLEDA_LINK, ADMIN_CONTACT, ADMIN_IDS, PLANS, WEBAPP_URL, WING_INFO
+from config import ABA_INFO, ACLEDA_INFO, ACLEDA_LINK, ADMIN_CONTACT, ADMIN_IDS, CHANNEL_ID, PLANS, WING_INFO
 from database import (
+    activate_pending_join,
     create_pending_payment,
     find_auto_reply,
     get_all_stories,
     get_subscription,
     log_user_message,
     mark_message_replied,
+    save_invite_link,
     upsert_user,
 )
 
@@ -76,7 +78,23 @@ async def send_status_info(message: Message) -> None:
     sub = await get_subscription(user_id)
     now = datetime.now(timezone.utc)
 
-    if not sub or sub["is_active"] == 0:
+    if sub and sub.get("status") == "pending_join":
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔗 ស្នើសុំ Link ចូលក្រុបថ្មី (24h)", callback_data="relink_invite")]
+            ]
+        )
+        await message.answer(
+            f"⏳ <b>ស្ថានភាព៖ រង់ចាំការចូល Group</b>\n"
+            f"📦 គម្រោង៖ <code>{sub['plan']}</code> ({sub.get('days', 30)} ថ្ងៃ)\n"
+            "📌 ថ្ងៃប្រើប្រាស់ <b>មិនទាន់ចាប់ផ្តើមកាត់ទេ</b> រហូតដល់អ្នកចុច Invite Link ចូល Group!\n"
+            "បើ Link ចាស់ផុតកំណត់ 24h ហើយ សូមចុចប៊ូតុងខាងក្រោមដើម្បីយក Link ថ្មី៖",
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+        return
+
+    if not sub or sub["is_active"] == 0 or not sub.get("expires_at"):
         await message.answer("❌ ស្ថានភាព៖ មិនទាន់មានសមាជិកភាព VIP ទេ។")
         return
 
@@ -154,7 +172,20 @@ async def menu_watch(message: Message) -> None:
     sub = await get_subscription(user_id)
     now = datetime.now(timezone.utc)
 
-    if sub and sub["is_active"] == 1:
+    if sub and sub.get("status") == "pending_join":
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔗 ស្នើសុំ Link ចូលក្រុបថ្មី (24h)", callback_data="relink_invite")]
+            ]
+        )
+        await message.answer(
+            "⏳ អ្នកបានបង់ប្រាក់រួចហើយ ប៉ុន្តែមិនទាន់ចូល Group នៅឡើយទេ។\n"
+            "ថ្ងៃប្រើប្រាស់មិនទាន់កាត់ទេ រហូតដល់អ្នកចុច Invite Link ចូល Group!",
+            reply_markup=kb,
+        )
+        return
+
+    if sub and sub["is_active"] == 1 and sub.get("expires_at"):
         expires_at = datetime.fromisoformat(sub["expires_at"])
         if expires_at > now:
             stories = await get_all_stories()
@@ -339,6 +370,65 @@ async def cb_faq(callback: CallbackQuery) -> None:
     text = answers.get(topic, "សូមជ្រើសរើសប្រធានបទខាងក្រោម៖")
     await callback.message.answer(text, parse_mode="HTML")
     await callback.answer()
+
+
+@router.callback_query(F.data == "relink_invite")
+async def cb_relink_invite(callback: CallbackQuery, bot: Bot) -> None:
+    user_id = callback.from_user.id
+    sub = await get_subscription(user_id)
+    if not sub or sub.get("status") != "pending_join":
+        await callback.answer("❌ អ្នកមិនមានគម្រោងរង់ចាំចូល Group ទេ។", show_alert=True)
+        return
+
+    try:
+        await bot.unban_chat_member(chat_id=CHANNEL_ID, user_id=user_id, only_if_banned=True)
+    except Exception:
+        pass
+
+    try:
+        invite_exp = datetime.now(timezone.utc) + timedelta(hours=24)
+        invite = await bot.create_chat_invite_link(
+            chat_id=CHANNEL_ID,
+            member_limit=1,
+            expire_date=timedelta(hours=24),
+        )
+        await save_invite_link(user_id, invite.invite_link, invite_exp)
+        await callback.message.answer(
+            "🔗 <b>នេះជា Invite Link ថ្មីរបស់អ្នក (ផុតកំណត់ 24 ម៉ោង / ចូលបាន ១ នាក់)៖</b>\n"
+            f"{invite.invite_link}\n\n"
+            "📌 ថ្ងៃប្រើប្រាស់នឹងចាប់ផ្តើមរាប់នៅពេលអ្នកចុចចូល Group!",
+            parse_mode="HTML",
+        )
+        await callback.answer()
+    except Exception as e:
+        logger.error("Failed to recreate invite link for %s: %s", user_id, e)
+        await callback.answer("❌ មិនអាចបង្កើត Link បានទេ សូមទាក់ទង Admin។", show_alert=True)
+
+
+@router.chat_member()
+async def on_chat_member_update(event: ChatMemberUpdated, bot: Bot) -> None:
+    if event.chat.id != CHANNEL_ID:
+        return
+    old_status = event.old_chat_member.status
+    new_status = event.new_chat_member.status
+    if old_status in ("left", "kicked") and new_status in ("member", "administrator", "restricted"):
+        user = event.new_chat_member.user
+        await upsert_user(user.id, user.username, user.full_name)
+        sub = await activate_pending_join(user.id)
+        if sub and sub.get("expires_at"):
+            exp_str = datetime.fromisoformat(sub["expires_at"]).strftime("%Y-%m-%d %H:%M UTC")
+            try:
+                await bot.send_message(
+                    chat_id=user.id,
+                    text=(
+                        f"🎉 ស្វាគមន៍ការចូល Group រឿង VIP!\n"
+                        f"📦 គម្រោង៖ <code>{sub['plan']}</code> ({sub.get('days', 30)} ថ្ងៃ)\n"
+                        f"📅 ចាប់ផ្តើមរាប់ថ្ងៃពីឥឡូវនេះ រហូតដល់៖ <code>{exp_str}</code>"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception as e:
+                logger.warning("Failed to send join welcome to %s: %s", user.id, e)
 
 
 @router.message(F.text)
